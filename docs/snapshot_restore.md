@@ -55,7 +55,11 @@ modified between the snapshot and restore phases to achieve some very special
 use cases. But for most cases, manually modifying the configuration should not
 be needed.
 
-`memory-ranges` stores the content of the guest RAM.
+`memory-ranges` stores the content of the guest RAM. It is as large as the
+saved guest RAM, but it is a sparse file where the destination filesystem
+supports them: guest RAM that was never populated is left as holes when
+possible. Copy a snapshot with a tool that preserves holes, for example
+`cp --sparse=always`, to keep it that small.
 
 `state.json` contains the virtual machine state. It is used to restore each
 component in the state it was left before the snapshot occurred.
