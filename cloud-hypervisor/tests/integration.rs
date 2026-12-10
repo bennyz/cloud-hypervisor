@@ -11896,6 +11896,17 @@ mod common_parallel {
         );
     }
 
+    #[test]
+    fn test_snapshot_restored_vm() {
+        snapshot_restore_common::_test_snapshot_restored_vm("copy");
+    }
+
+    #[test]
+    #[cfg(not(feature = "mshv"))]
+    fn test_snapshot_restored_vm_copyonwrite() {
+        snapshot_restore_common::_test_snapshot_restored_vm("copyonwrite");
+    }
+
     // Takes and restores delta snapshots of a VM restored copy-on-write
     #[test]
     #[cfg(not(feature = "mshv"))]
@@ -12963,6 +12974,23 @@ mod snapshot_restore_common {
         ));
     }
 
+    // Writes random data to guest RAM, next to its checksum.
+    fn write_guest_ram_file(guest: &Guest, name: &str) {
+        guest
+            .ssh_command(&format!(
+                "sudo dd if=/dev/urandom of=/dev/shm/{name} bs=1M count=64 \
+                 && sudo sh -c 'sha256sum /dev/shm/{name} > /dev/shm/{name}.sha256'"
+            ))
+            .expect("Failed to write guest RAM");
+    }
+
+    // Checks the data that `write_guest_ram_file()` wrote against its checksum.
+    fn check_guest_ram_file(guest: &Guest, name: &str) {
+        guest
+            .ssh_command(&format!("sha256sum -c /dev/shm/{name}.sha256"))
+            .expect("Guest RAM changed across snapshot and restore");
+    }
+
     /// Easy disambiguation between snapshot/restore variants.
     #[derive(Clone, Copy, Default)]
     pub(crate) struct SnapshotRestoreTest {
@@ -13113,6 +13141,8 @@ mod snapshot_restore_common {
             #[cfg(target_arch = "x86_64")]
             guest.add_test_disk(&api_socket_source);
 
+            write_guest_ram_file(&guest, "snapshot-test");
+
             snapshot_restore_common::snapshot_and_check_events(
                 &api_socket_source,
                 &snapshot_dir,
@@ -13130,6 +13160,22 @@ mod snapshot_restore_common {
         });
 
         handle_child_output(r, &output);
+
+        // The source VM never used all of its private anonymous guest RAM,
+        // so the memory file has holes. MSHV is left out: it is not known
+        // here whether it populates guest RAM up front.
+        #[cfg(not(feature = "mshv"))]
+        {
+            use std::os::unix::fs::MetadataExt;
+
+            let metadata = fs::metadata(Path::new(&snapshot_dir).join(SNAPSHOT_FILENAME)).unwrap();
+            assert!(
+                metadata.blocks() * 512 < metadata.len(),
+                "Snapshot memory file has no holes: {} bytes allocated for {} bytes",
+                metadata.blocks() * 512,
+                metadata.len()
+            );
+        }
 
         let snapshot_memory_checksum = if memory_restore_mode == Some("copyonwrite") {
             let memory_file_path = Path::new(&snapshot_dir).join(SNAPSHOT_FILENAME);
@@ -13287,6 +13333,8 @@ mod snapshot_restore_common {
 
             guest.check_devices_common(Some(&socket), Some(&console_text), None);
 
+            check_guest_ram_file(&guest, "snapshot-test");
+
             if memory_restore_mode == Some("copyonwrite") {
                 guest
                     .ssh_command(
@@ -13391,6 +13439,117 @@ mod snapshot_restore_common {
                 "Copy-on-write restore modified the snapshot memory file"
             );
         }
+    }
+
+    // Snapshots a VM that was itself restored from a snapshot, then restores
+    // that second snapshot. What a snapshot writes depends on how the restore
+    // set up guest RAM, so this checks that the RAM written before each
+    // snapshot survives both.
+    pub(crate) fn _test_snapshot_restored_vm(memory_restore_mode: &str) {
+        let disk_config = UbuntuDiskConfig::new(JAMMY_IMAGE_NAME.to_string());
+        let guest = Guest::new(Box::new(disk_config));
+        let api_socket_source = format!("{}.1", temp_api_path(&guest.tmp_dir));
+        let event_path = temp_event_monitor_path(&guest.tmp_dir);
+        let snapshot_dir = temp_snapshot_dir_path(&guest.tmp_dir);
+        let snapshot_dir2 =
+            String::from(guest.tmp_dir.as_path().join("snapshot2").to_str().unwrap());
+        fs::create_dir(&snapshot_dir2).unwrap();
+
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api_socket_source])
+            .args(["--event-monitor", format!("path={event_path}").as_str()])
+            .args(["--cpus", "boot=4"])
+            .args(["--memory", "size=1G"])
+            .default_kernel_cmdline()
+            .default_disks()
+            .default_net()
+            .capture_output()
+            .spawn()
+            .unwrap();
+
+        let r = panic::catch_unwind(|| {
+            guest.wait_vm_boot().unwrap();
+            write_guest_ram_file(&guest, "first-snapshot-test");
+            snapshot_and_check_events(&api_socket_source, &snapshot_dir, &event_path);
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+
+        let api_socket_restored = format!("{}.2", temp_api_path(&guest.tmp_dir));
+        let event_path_restored = format!("{}.2", temp_event_monitor_path(&guest.tmp_dir));
+
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api_socket_restored])
+            .args([
+                "--event-monitor",
+                format!("path={event_path_restored}").as_str(),
+            ])
+            .args([
+                "--restore",
+                format!(
+                    "source_url=file://{snapshot_dir},resume=true,\
+                     memory_restore_mode={memory_restore_mode}"
+                )
+                .as_str(),
+            ])
+            .capture_output()
+            .spawn()
+            .unwrap();
+
+        let r = panic::catch_unwind(|| {
+            assert!(wait_for_latest_events_exact_str(
+                Duration::from_secs(30),
+                &["restored", "resuming", "resumed"],
+                &event_path_restored
+            ));
+
+            check_guest_ram_file(&guest, "first-snapshot-test");
+            // Guest RAM that changes after the restore.
+            write_guest_ram_file(&guest, "second-snapshot-test");
+
+            snapshot_and_check_events(&api_socket_restored, &snapshot_dir2, &event_path_restored);
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+
+        let api_socket_restored2 = format!("{}.3", temp_api_path(&guest.tmp_dir));
+        let event_path_restored2 = format!("{}.3", temp_event_monitor_path(&guest.tmp_dir));
+
+        let mut child = GuestCommand::new(&guest)
+            .args(["--api-socket", &api_socket_restored2])
+            .args([
+                "--event-monitor",
+                format!("path={event_path_restored2}").as_str(),
+            ])
+            .args([
+                "--restore",
+                format!("source_url=file://{snapshot_dir2},resume=true").as_str(),
+            ])
+            .capture_output()
+            .spawn()
+            .unwrap();
+
+        let r = panic::catch_unwind(|| {
+            assert!(wait_for_latest_events_exact_str(
+                Duration::from_secs(30),
+                &["restored", "resuming", "resumed"],
+                &event_path_restored2
+            ));
+
+            check_guest_ram_file(&guest, "first-snapshot-test");
+            check_guest_ram_file(&guest, "second-snapshot-test");
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+
+        let _ = remove_dir_all(snapshot_dir.as_str());
+        let _ = remove_dir_all(snapshot_dir2.as_str());
     }
 
     #[cfg(not(feature = "mshv"))]
