@@ -4264,9 +4264,12 @@ impl Transportable for MemoryManager {
         // write path which never writes past the growing EOF.
         let sparse_layout = memory_file.set_len(total_len).is_ok();
 
+        // Finds the private pages of guest RAM, for the paths that write
+        // only those and leave the rest of the pre-sized file as it is.
+        let pagemap = PageMap::get().filter(|_| sparse_layout);
+
         if let Some(source) = &self.cow_source
-            && sparse_layout
-            && let Some(pagemap) = PageMap::get()
+            && let Some(pagemap) = pagemap
             && source.ranges == self.snapshot_memory_ranges
         {
             // The pages not written since the restore read from the source:
@@ -4294,6 +4297,13 @@ impl Transportable for MemoryManager {
             return Ok(());
         }
 
+        // The pages of a private anonymous mapping that were never populated
+        // read as zeros, as the holes of the file do, so only the others
+        // need writing. That does not hold once a restore mapped a snapshot
+        // file over guest RAM or populates it through userfaultfd.
+        let anonymous_pagemap =
+            pagemap.filter(|_| self.cow_source.is_none() && self.uffd_handler.is_none());
+
         let mut file_cursor: u64 = 0;
 
         for range in self.snapshot_memory_ranges.ranges() {
@@ -4318,11 +4328,24 @@ impl Transportable for MemoryManager {
                 )
                 .map_err(Error::SnapshotWriteSparse)
                 .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+            } else if let Some(pagemap) = anonymous_pagemap
+                && guest_memory
+                    .find_region(GuestAddress(range.gpa))
+                    .is_some_and(|region| region.file_offset().is_none())
+            {
+                write_private_pages(
+                    &*guest_memory,
+                    pagemap,
+                    &mut memory_file,
+                    file_cursor,
+                    range,
+                )?;
+                wrote_sparse = true;
             }
 
             if !wrote_sparse {
-                // Dense fallback: anonymous mmap or hugetlbfs (no
-                // SEEK_HOLE).
+                // Dense fallback: hugetlbfs (no SEEK_HOLE), a private file
+                // mapping, or anonymous memory without the pagemap.
                 write_guest_range(
                     &*guest_memory,
                     &mut memory_file,
@@ -4432,9 +4455,9 @@ pub(crate) fn write_guest_range<M: GuestMemoryBackend>(
     Ok(())
 }
 
-// Returns the guest ranges in `range` that no longer read from the restore
-// source. Runs of unchanged pages of `merge_gap` pages or less between them
-// are joined in.
+// Returns the guest ranges in `range` that the process has its own copy of.
+// Runs of other pages of `merge_gap` pages or less between them are joined
+// in.
 fn private_guest_ranges<M: GuestMemoryBackend>(
     guest_memory: &M,
     pagemap: &PageMap,
@@ -4458,9 +4481,11 @@ fn private_guest_ranges<M: GuestMemoryBackend>(
         .collect())
 }
 
-// Writes the guest pages of `range` that no longer read from the restore
-// source over the content of that source in `file`, where the range starts
-// at `file_offset`.
+// Writes the pages of `range` that the process has its own copy of into
+// `file`, where the range starts at `file_offset`. The rest of the range is
+// left as it is in `file`, which must already read as what the mapping is
+// backed by: the content of the restore source for guest RAM mapped from it,
+// holes for private anonymous guest RAM.
 fn write_private_pages<M: GuestMemoryBackend>(
     guest_memory: &M,
     pagemap: &PageMap,
@@ -4763,6 +4788,59 @@ mod tests {
         assert!(got == want);
         assert_eq!(content[page as usize], 2);
         assert_eq!(got[page as usize], 0x55);
+    }
+
+    #[test]
+    fn anonymous_snapshot_writes_populated_pages_only() {
+        let page = get_page_size() as usize;
+        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), 64 * page)])
+            .unwrap()
+            .memory();
+        // SAFETY: the range is the anonymous mapping that `gm` owns.
+        let ret = unsafe {
+            libc::madvise(
+                gm.get_host_address(GuestAddress(0)).unwrap().cast(),
+                64 * page,
+                libc::MADV_NOHUGEPAGE,
+            )
+        };
+        // A write then populates its own page only, whatever the THP sizes
+        // the host has enabled. A kernel built without THP rejects the
+        // advice and needs none.
+        assert!(ret == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL));
+        gm.write_obj::<u8>(0x55, GuestAddress(3 * page as u64))
+            .unwrap();
+        gm.write_obj::<u8>(0x77, GuestAddress((40 * page + 9) as u64))
+            .unwrap();
+
+        // The sentinel shows what the snapshot leaves unwritten.
+        let mut snapshot = tempfile::tempfile().unwrap();
+        snapshot.write_all(&vec![0xfe; 65 * page]).unwrap();
+        write_private_pages(
+            &*gm,
+            PageMap::get().unwrap(),
+            &mut snapshot,
+            page as u64,
+            &MemoryRange {
+                gpa: 0,
+                length: (64 * page) as u64,
+            },
+        )
+        .unwrap();
+
+        let mut got = vec![0u8; 65 * page];
+        snapshot.read_exact_at(&mut got, 0).unwrap();
+        let mut want = vec![0xfe; 65 * page];
+        for populated in [3, 40] {
+            gm.read_slice(
+                &mut want[(populated + 1) * page..(populated + 2) * page],
+                GuestAddress((populated * page) as u64),
+            )
+            .unwrap();
+        }
+        assert!(got == want);
+        assert_eq!(got[4 * page], 0x55);
+        assert_eq!(got[41 * page + 9], 0x77);
     }
 
     #[test]

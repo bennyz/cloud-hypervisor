@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-//! Reads `/proc/self/pagemap` to find the pages of a private file mapping
-//! that are private copies and no longer read from the file.
+//! Reads `/proc/self/pagemap` to find the pages of a private mapping that the
+//! process has its own copy of: in a file mapping, the pages that no longer
+//! read from the file, and in an anonymous mapping, the pages that were
+//! populated, where the others read as zeros.
 
 use std::fs::File;
 use std::io;
@@ -84,7 +86,8 @@ impl PageMap {
     }
 }
 
-// A present or swapped page without the file bit no longer reads from the file.
+// A present or swapped page without the file bit no longer reads from the
+// file, or from the huge zero page in an anonymous mapping.
 fn is_private(entry: u64) -> bool {
     entry & (PRESENT | SWAPPED) != 0 && entry & FILE_PAGE == 0
 }
