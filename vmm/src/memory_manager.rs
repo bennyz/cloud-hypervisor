@@ -58,7 +58,7 @@ use crate::guest_memory_delta::{DeltaError, apply_memory_delta, write_memory_del
 use crate::migration::transport::SocketStream;
 use crate::migration::url_to_path;
 use crate::pagemap::PageMap;
-use crate::sparse::{clone_file_range, next_data_extent, write_region_sparse};
+use crate::sparse::{clone_file_range, copy_region, next_data_extent, write_region_sparse};
 use crate::uffd::{
     self, FileUffdMemorySource, SocketUffdMemorySource, Uffd, UffdHole, UffdMemorySource, UffdPage,
     UffdRange,
@@ -793,6 +793,9 @@ pub enum Error {
         #[source]
         source: io::Error,
     },
+
+    #[error("Error copying the restore source")]
+    SnapshotCopyRestoreSource(#[source] io::Error),
 
     #[error("Error writing sparse memory snapshot region")]
     SnapshotWriteSparse(#[source] io::Error),
@@ -4252,31 +4255,6 @@ impl Transportable for MemoryManager {
 
         let guest_memory = self.guest_memory.memory();
 
-        if let Some(source) = &self.cow_source
-            && let Some(pagemap) = PageMap::get()
-            && source.ranges == self.snapshot_memory_ranges
-        {
-            match clone_file_range(&source.file, &memory_file, total_len) {
-                Ok(()) => {
-                    let mut file_offset: u64 = 0;
-                    for range in source.ranges.ranges() {
-                        write_private_pages(
-                            &*guest_memory,
-                            pagemap,
-                            &mut memory_file,
-                            file_offset,
-                            range,
-                        )?;
-                        file_offset += range.length;
-                    }
-                    return Ok(());
-                }
-                Err(e) => {
-                    warn!("Snapshot: restore source not cloned, writing all guest memory: {e}");
-                }
-            }
-        }
-
         // Pre-size the file so per-region write_at lands at the dense-layout
         // offset. On filesystems that support sparse files unwritten bytes
         // become real holes; on others the kernel zero-fills the allocation,
@@ -4285,6 +4263,36 @@ impl Transportable for MemoryManager {
         // reject ftruncate-extend with EOPNOTSUPP), fall back to the dense
         // write path which never writes past the growing EOF.
         let sparse_layout = memory_file.set_len(total_len).is_ok();
+
+        if let Some(source) = &self.cow_source
+            && sparse_layout
+            && let Some(pagemap) = PageMap::get()
+            && source.ranges == self.snapshot_memory_ranges
+        {
+            // The pages not written since the restore read from the source:
+            // share its extents where the filesystem can, and copy them
+            // elsewhere, which keeps the holes of the source. Reading them
+            // from guest memory instead would populate every hole.
+            clone_file_range(&source.file, &memory_file, total_len)
+                .or_else(|e| {
+                    debug!("Snapshot: restore source not cloned, copying it: {e}");
+                    copy_region(&source.file, 0, &memory_file, 0, total_len)
+                })
+                .map_err(Error::SnapshotCopyRestoreSource)
+                .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+            let mut file_offset: u64 = 0;
+            for range in source.ranges.ranges() {
+                write_private_pages(
+                    &*guest_memory,
+                    pagemap,
+                    &mut memory_file,
+                    file_offset,
+                    range,
+                )?;
+                file_offset += range.length;
+            }
+            return Ok(());
+        }
 
         let mut file_cursor: u64 = 0;
 
