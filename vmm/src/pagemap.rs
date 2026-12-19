@@ -10,7 +10,9 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
+use std::sync::OnceLock;
 
+use log::warn;
 use vm_allocator::page_size::get_page_size;
 
 const PRESENT: u64 = 1 << 63;
@@ -24,10 +26,22 @@ pub(crate) struct PageMap {
 }
 
 impl PageMap {
-    pub(crate) fn open() -> io::Result<Self> {
-        Ok(Self {
-            file: File::open("/proc/self/pagemap")?,
-        })
+    /// Returns the pagemap of this process, which the first call opens.
+    /// Landlock denies opening it, so the first call has to come before
+    /// Landlock restricts the calling thread. An open that fails is not
+    /// retried: `None` then holds for the life of the process.
+    pub(crate) fn get() -> Option<&'static Self> {
+        static PAGEMAP: OnceLock<Option<PageMap>> = OnceLock::new();
+        PAGEMAP
+            .get_or_init(|| {
+                File::open("/proc/self/pagemap")
+                    .inspect_err(|e| {
+                        warn!("Snapshots will write all private guest memory: {e}");
+                    })
+                    .ok()
+                    .map(|file| Self { file })
+            })
+            .as_ref()
     }
 
     /// Returns the private copies in `[addr, addr + len)` as byte ranges
@@ -113,7 +127,7 @@ mod tests {
         assert_eq!(memory.read_obj::<u8>(31 * page).unwrap(), 1);
 
         let page = page as u64;
-        let pagemap = PageMap::open().unwrap();
+        let pagemap = PageMap::get().unwrap();
         assert_eq!(
             pagemap
                 .private_ranges(region.as_ptr() as u64, 32 * page, 8)

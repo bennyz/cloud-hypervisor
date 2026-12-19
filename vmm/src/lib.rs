@@ -74,6 +74,7 @@ use crate::migration::worker::{
     MigrationSeccompFilters, MigrationWorker, MigrationWorkerHandle, MigrationWorkerResult,
 };
 use crate::migration::{check_vm_state_origin, get_vm_snapshot, recv_vm_config, recv_vm_state};
+use crate::pagemap::PageMap;
 use crate::seccomp_filters::{Thread, get_seccomp_filter};
 use crate::vm::{Error as VmError, SnapshotCompat, SnapshotInfo, SnapshotMetadata, Vm, VmState};
 use crate::vm_config::{
@@ -2731,6 +2732,8 @@ impl Vmm {
 }
 
 fn apply_landlock(vm_config: &mut VmConfig) -> result::Result<(), LandlockError> {
+    // Snapshots read the pagemap, which Landlock denies opening.
+    PageMap::get();
     vm_config.apply_landlock()?;
     Ok(())
 }
